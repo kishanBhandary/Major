@@ -1,0 +1,15 @@
+Flask==3.1.0
+gunicorn==23.0.0
+nltk
+textstat
+spacy
+requests
+torch
+easyocr
+openai-whisper
+transformers
+sentencepiece
+symspellpy
+deep-translator
+gTTS
+language-tool-python
