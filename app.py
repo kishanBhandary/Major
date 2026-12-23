@@ -12,7 +12,6 @@ import time
 import uuid
 import nltk
 import textstat
-import spacy
 import requests
 import logging
 import torch
@@ -45,51 +44,75 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 print(f"🖥️ Using device: {device}")
 
 # ==========================================
-# 2️⃣ MODEL LOADING
+# 2️⃣ MODEL LOADING (Lightweight at startup; heavy models lazy-loaded)
 # ==========================================
-print("\n📚 Loading Models...")
+print("\n📚 Initializing lightweight components...")
 
-# --- EasyOCR ---
-ocr_reader = easyocr.Reader(['en'])
-print("✅ EasyOCR loaded")
-
-# --- Pegasus ---
-pegasus_model_name = "tuner007/pegasus_paraphrase"
-pegasus_tokenizer = AutoTokenizer.from_pretrained(pegasus_model_name)
-pegasus_model = AutoModelForSeq2SeqLM.from_pretrained(pegasus_model_name).to(device)
-print("✅ Pegasus model loaded")
-
-# --- SymSpell ---
+# --- SymSpell (fast, ~30MB) ---
 spell_checker = SymSpell(max_dictionary_edit_distance=2, prefix_length=7)
 dictionary_path = str(importlib.resources.files("symspellpy") / "frequency_dictionary_en_82_765.txt")
 spell_checker.load_dictionary(dictionary_path, term_index=0, count_index=1)
 print("✅ SymSpell loaded")
 
-# --- Grammar Tool (LanguageTool local python wrapper) ---
-try:
-    grammar_tool = language_tool_python.LanguageTool('en-US')
-    print("✅ Grammar tool ready")
-except Exception as e:
-    logger.error(f"Failed to initialize LanguageTool: {e}")
-    grammar_tool = None
+# --- Lazy-loaded heavy models (prevents Render startup timeout / OOM) ---
+_model_lock = threading.Lock()
+ocr_reader = None
+pegasus_tokenizer = None
+pegasus_model = None
+grammar_tool = None
+_grammar_init_attempted = False
+stt_model = None
 
-# --- Whisper STT ---
-stt_model = whisper.load_model("base")
-print("✅ Whisper STT ready")
 
-# --- Translator (deep-translator) ---
-print("🔹 Using deep-translator GoogleTranslator for translations")
-# No global instantiation needed; we'll call GoogleTranslator(...) in endpoint
+def get_ocr_reader():
+    global ocr_reader
+    if ocr_reader is None:
+        with _model_lock:
+            if ocr_reader is None:
+                ocr_reader = easyocr.Reader(['en'])
+                print("✅ EasyOCR loaded")
+    return ocr_reader
 
-# --- SpaCy ---
-try:
-    nlp = spacy.load("en_core_web_sm")
-except OSError:
-    from spacy.cli import download
-    download("en_core_web_sm")
-    nlp = spacy.load("en_core_web_sm")
 
-print("\n✅ All models loaded successfully!\n")
+def get_pegasus():
+    global pegasus_tokenizer, pegasus_model
+    if pegasus_model is None or pegasus_tokenizer is None:
+        with _model_lock:
+            if pegasus_model is None or pegasus_tokenizer is None:
+                model_name = "tuner007/pegasus_paraphrase"
+                pegasus_tokenizer = AutoTokenizer.from_pretrained(model_name)
+                pegasus_model = AutoModelForSeq2SeqLM.from_pretrained(model_name).to(device)
+                print("✅ Pegasus model loaded")
+    return pegasus_tokenizer, pegasus_model
+
+
+def get_grammar_tool():
+    global grammar_tool, _grammar_init_attempted
+    if not _grammar_init_attempted:
+        with _model_lock:
+            if not _grammar_init_attempted:
+                _grammar_init_attempted = True
+                try:
+                    grammar_tool = language_tool_python.LanguageTool('en-US')
+                    print("✅ Grammar tool ready")
+                except Exception as e:
+                    logger.error(f"Failed to initialize local LanguageTool: {e}")
+                    grammar_tool = None
+    return grammar_tool
+
+
+def get_stt_model():
+    global stt_model
+    if stt_model is None:
+        with _model_lock:
+            if stt_model is None:
+                stt_model = whisper.load_model("base")
+                print("✅ Whisper STT ready")
+    return stt_model
+
+
+print("🔹 Using Google Translate + MyMemory fallback for translations")
+print("\n✅ Backend ready to serve!\n")
 
 # ==========================================
 # 3️⃣ HELPER FUNCTIONS
@@ -130,10 +153,11 @@ def simplify_text_pipeline(text: str) -> str:
         if readability_score > 85 and len(text.split()) < 10:
             return "This text is already simple or cannot be simplified further."
 
+        tok, mod = get_pegasus()
         prompt = f"Paraphrase this sentence in simple and clear English: {text}"
-        inputs = pegasus_tokenizer([prompt], return_tensors="pt", padding=True, truncation=True).to(device)
-        outputs = pegasus_model.generate(**inputs, max_length=256, num_beams=5)
-        simplified = pegasus_tokenizer.decode(outputs[0], skip_special_tokens=True).strip()
+        inputs = tok([prompt], return_tensors="pt", padding=True, truncation=True).to(device)
+        outputs = mod.generate(**inputs, max_length=256, num_beams=5)
+        simplified = tok.decode(outputs[0], skip_special_tokens=True).strip()
 
         replacements = {
             "utilize": "use", "commence": "start", "terminate": "end", "obtain": "get",
@@ -256,7 +280,7 @@ def ocr_endpoint():
     filepath = os.path.join(app.config['UPLOAD_FOLDER'], fname)
     try:
         file.save(filepath)
-        result = ocr_reader.readtext(filepath, detail=0, paragraph=True)
+        result = get_ocr_reader().readtext(filepath, detail=0, paragraph=True)
         if not result:
             return jsonify({'error': 'No text found in image'}), 400
         return jsonify({'text': " ".join(result)})
@@ -285,7 +309,7 @@ def simplify_endpoint():
 def simplify_hybrid():
     """Hybrid simplification with Pegasus, Lexical, and Grammar correction."""
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True) or {}
         text = data.get("text", "").strip()
         if not text or len(text.split()) < 4:
             return jsonify({"simplified_text": "This text is already simple or cannot be simplified further."})
@@ -296,11 +320,16 @@ def simplify_hybrid():
         if readability_score > 85 and len(words) < 10 and not has_complex:
             return jsonify({"simplified_text": "This text is already simple or cannot be simplified further."})
 
-        # Step 1: Pegasus Simplification
-        prompt = f"Rewrite this in simple and clear English: {text}"
-        inputs = pegasus_tokenizer([prompt], return_tensors="pt", truncation=True, padding="longest").to(device)
-        outputs = pegasus_model.generate(**inputs, max_length=256, num_beams=5, temperature=1.0)
-        simplified_text = pegasus_tokenizer.decode(outputs[0], skip_special_tokens=True).strip()
+        # Step 1: Pegasus Simplification (with lexical fallback if low memory)
+        try:
+            tok, mod = get_pegasus()
+            prompt = f"Rewrite this in simple and clear English: {text}"
+            inputs = tok([prompt], return_tensors="pt", truncation=True, padding="longest").to(device)
+            outputs = mod.generate(**inputs, max_length=256, num_beams=5, temperature=1.0)
+            simplified_text = tok.decode(outputs[0], skip_special_tokens=True).strip()
+        except Exception as peg_err:
+            logger.warning(f"Pegasus unavailable, using lexical simplification fallback: {peg_err}")
+            simplified_text = text
 
         # Step 2: Replace complex words
         for word in simplified_text.split():
@@ -309,10 +338,11 @@ def simplify_hybrid():
                 simplified_text = simplified_text.replace(word, simpler)
 
         # Step 3: Grammar correction (normalize first)
-        if grammar_tool:
+        gt = get_grammar_tool()
+        if gt:
             try:
                 normalized = normalize_for_grammar(simplified_text)
-                matches = grammar_tool.check(normalized)
+                matches = gt.check(normalized)
                 corrected_text = lt_utils.correct(normalized, matches)
             except Exception as ge:
                 logger.error(f"Grammar fallback in hybrid simplification failed: {ge}")
@@ -347,17 +377,39 @@ def grammar_endpoint():
 
     # Normalize for better detection (capitalization & simple patterns)
     normalized = normalize_for_grammar(text)
+    gt = get_grammar_tool()
 
-    if not grammar_tool:
-        # If LanguageTool not available, return normalized text as corrected fallback
-        return jsonify({
-            'highlighted_text': html.escape(normalized),
-            'corrected_text': normalized,
-            'match_count': 1 if normalized.strip().lower() != text.strip().lower() else 0
-        })
+    if not gt:
+        # If local LanguageTool not available (e.g. low RAM), try LanguageTool public API
+        try:
+            api_res = requests.post(
+                "https://api.languagetool.org/v2/check",
+                data={"text": normalized, "language": "en-US"},
+                timeout=8,
+            )
+            api_res.raise_for_status()
+            api_matches = api_res.json().get("matches", [])
+            corrected_chars = list(normalized)
+            for m in sorted(api_matches, key=lambda x: x.get("offset", 0), reverse=True):
+                reps = m.get("replacements") or []
+                if reps:
+                    s = m["offset"]
+                    e = s + m["length"]
+                    corrected_chars[s:e] = list(reps[0]["value"])
+            return jsonify({
+                'highlighted_text': html.escape(normalized),
+                'corrected_text': "".join(corrected_chars),
+                'match_count': len(api_matches)
+            })
+        except Exception:
+            return jsonify({
+                'highlighted_text': html.escape(normalized),
+                'corrected_text': normalized,
+                'match_count': 1 if normalized.strip().lower() != text.strip().lower() else 0
+            })
 
     try:
-        matches = grammar_tool.check(normalized)
+        matches = gt.check(normalized)
         corrected = lt_utils.correct(normalized, matches)
 
         # Build highlighted HTML safely (escape non-error parts)
@@ -439,7 +491,7 @@ def stt_endpoint():
     path = os.path.join(app.config['UPLOAD_FOLDER'], tmp_name)
     try:
         audio.save(path)
-        result = stt_model.transcribe(path)
+        result = get_stt_model().transcribe(path)
         return jsonify({'text': result.get('text', '')})
     except Exception as e:
         logging.error(f"STT error: {e}")
