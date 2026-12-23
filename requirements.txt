@@ -13,3 +13,4 @@ symspellpy
 deep-translator
 gTTS
 language-tool-python
+protobuf
