@@ -10,24 +10,15 @@ import re
 import threading
 import time
 import uuid
-import nltk
 import textstat
 import requests
 import logging
-import torch
-import easyocr
-import whisper
 import importlib.resources
 import html
-from nltk.corpus import wordnet
 from flask import Flask, request, jsonify, render_template, send_file
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 from symspellpy import SymSpell, Verbosity
-# replaced googletrans with deep-translator
 from deep_translator import GoogleTranslator, MyMemoryTranslator
 from gtts import gTTS
-import language_tool_python
-from language_tool_python import utils as lt_utils
 
 # ==========================================
 # 1️⃣ INITIAL SETUP
@@ -39,9 +30,6 @@ app = Flask(__name__)
 
 app.config['UPLOAD_FOLDER'] = os.path.join(os.getcwd(), 'uploads')
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
-
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f"🖥️ Using device: {device}")
 
 # ==========================================
 # 2️⃣ MODEL LOADING (Lightweight at startup; heavy models lazy-loaded)
@@ -69,6 +57,7 @@ def get_ocr_reader():
     if ocr_reader is None:
         with _model_lock:
             if ocr_reader is None:
+                import easyocr
                 ocr_reader = easyocr.Reader(['en'])
                 print("✅ EasyOCR loaded")
     return ocr_reader
@@ -79,6 +68,9 @@ def get_pegasus():
     if pegasus_model is None or pegasus_tokenizer is None:
         with _model_lock:
             if pegasus_model is None or pegasus_tokenizer is None:
+                import torch
+                from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
+                device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
                 model_name = "tuner007/pegasus_paraphrase"
                 pegasus_tokenizer = AutoTokenizer.from_pretrained(model_name)
                 pegasus_model = AutoModelForSeq2SeqLM.from_pretrained(model_name).to(device)
@@ -93,6 +85,7 @@ def get_grammar_tool():
             if not _grammar_init_attempted:
                 _grammar_init_attempted = True
                 try:
+                    import language_tool_python
                     grammar_tool = language_tool_python.LanguageTool('en-US')
                     print("✅ Grammar tool ready")
                 except Exception as e:
@@ -106,6 +99,7 @@ def get_stt_model():
     if stt_model is None:
         with _model_lock:
             if stt_model is None:
+                import whisper
                 stt_model = whisper.load_model("base")
                 print("✅ Whisper STT ready")
     return stt_model
@@ -131,6 +125,7 @@ def get_online_simple_word(word):
     except Exception:
         pass
     try:
+        from nltk.corpus import wordnet
         synsets = wordnet.synsets(word)
         if synsets:
             for lemma in synsets[0].lemmas():
@@ -155,7 +150,7 @@ def simplify_text_pipeline(text: str) -> str:
 
         tok, mod = get_pegasus()
         prompt = f"Paraphrase this sentence in simple and clear English: {text}"
-        inputs = tok([prompt], return_tensors="pt", padding=True, truncation=True).to(device)
+        inputs = tok([prompt], return_tensors="pt", padding=True, truncation=True).to(mod.device)
         outputs = mod.generate(**inputs, max_length=256, num_beams=5)
         simplified = tok.decode(outputs[0], skip_special_tokens=True).strip()
 
@@ -324,7 +319,7 @@ def simplify_hybrid():
         try:
             tok, mod = get_pegasus()
             prompt = f"Rewrite this in simple and clear English: {text}"
-            inputs = tok([prompt], return_tensors="pt", truncation=True, padding="longest").to(device)
+            inputs = tok([prompt], return_tensors="pt", truncation=True, padding="longest").to(mod.device)
             outputs = mod.generate(**inputs, max_length=256, num_beams=5, temperature=1.0)
             simplified_text = tok.decode(outputs[0], skip_special_tokens=True).strip()
         except Exception as peg_err:
@@ -341,6 +336,7 @@ def simplify_hybrid():
         gt = get_grammar_tool()
         if gt:
             try:
+                from language_tool_python import utils as lt_utils
                 normalized = normalize_for_grammar(simplified_text)
                 matches = gt.check(normalized)
                 corrected_text = lt_utils.correct(normalized, matches)
@@ -409,6 +405,7 @@ def grammar_endpoint():
             })
 
     try:
+        from language_tool_python import utils as lt_utils
         matches = gt.check(normalized)
         corrected = lt_utils.correct(normalized, matches)
 
